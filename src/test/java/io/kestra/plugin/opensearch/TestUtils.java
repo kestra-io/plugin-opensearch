@@ -28,7 +28,7 @@ final class TestUtils {
         OpensearchConnection connection = OpensearchConnection.builder().hosts(Property.ofValue(hosts)).build();
 
         OpenSearchClient client = new OpenSearchClient(connection.client(runContext));
-        BooleanResponse gbif = client.indices().exists(ExistsRequest.of(builder -> builder.index("gbig")));
+        BooleanResponse gbif = client.indices().exists(ExistsRequest.of(builder -> builder.index("gbif")));
         if (!gbif.value()) {
             // use a bulk task to init the index
             try (InputStream resourceAsStream = Thread.currentThread().getContextClassLoader().getResourceAsStream("gbif_data.json")) {
@@ -43,6 +43,8 @@ final class TestUtils {
                 Bulk.Output runOutput = put.run(runContext);
 
                 assertThat(runOutput.getSize(), is(900L));
+
+                client.indices().refresh(r -> r.index("gbif"));
             }
         }
     }

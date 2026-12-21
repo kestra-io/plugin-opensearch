@@ -5,6 +5,7 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.opensearch.client.opensearch.OpenSearchClient;
 import org.opensearch.client.opensearch._types.Time;
@@ -12,6 +13,7 @@ import org.opensearch.client.opensearch.core.ClearScrollRequest;
 import org.opensearch.client.opensearch.core.ScrollRequest;
 import org.opensearch.client.opensearch.core.SearchRequest;
 import org.opensearch.client.opensearch.core.SearchResponse;
+import org.opensearch.client.opensearch.core.search.HitsMetadata;
 import org.opensearch.client.transport.rest_client.RestClientTransport;
 import org.slf4j.Logger;
 
@@ -86,32 +88,47 @@ public class Scroll extends AbstractSearch implements RunnableTask<Scroll.Output
             AtomicLong requestsCount = new AtomicLong();
             AtomicLong requestsDuration = new AtomicLong();
 
-            String scrollId = null;
+            var scrollId = new AtomicReference<String>();
 
             try {
                 SearchResponse<Map> searchResponse = client.search(request.build(), Map.class);
-                scrollId = searchResponse.scrollId();
+                scrollId.set(searchResponse.scrollId());
+                requestsDuration.addAndGet(searchResponse.took());
+                requestsCount.incrementAndGet();
 
-                do {
-                    requestsDuration.addAndGet(searchResponse.took());
-                    requestsCount.incrementAndGet();
+                // FileSerde.writeAll closes the output stream, so all pages must go through a single call
+                var hitFlux = Flux.just(searchResponse.hits())
+                    .expand(hits ->
+                    {
+                        if (hits.hits().isEmpty()) {
+                            return Mono.empty();
+                        }
 
-                    Flux<Map> hitFlux = Flux.fromIterable(searchResponse.hits().hits()).map(hit -> hit.source());
-                    Mono<Long> longMono = FileSerde.writeAll(output, hitFlux);
+                        return Mono.fromCallable(() ->
+                        {
+                            var scrollResponse = client.scroll(
+                                new ScrollRequest.Builder()
+                                    .scrollId(scrollId.get())
+                                    .scroll(new Time.Builder().time("60s").build())
+                                    .build(),
+                                Map.class
+                            );
+                            scrollId.set(scrollResponse.scrollId());
+                            if (!scrollResponse.hits().hits().isEmpty()) {
+                                requestsDuration.addAndGet(scrollResponse.took());
+                                requestsCount.incrementAndGet();
+                            }
+                            return scrollResponse.hits();
+                        });
+                    }, 1)
+                    .concatMapIterable(HitsMetadata::hits, 1)
+                    .map(hit -> hit.source());
 
-                    recordsCount.addAndGet(longMono.block());
-
-                    ScrollRequest searchScrollRequest = new ScrollRequest.Builder()
-                        .scrollId(scrollId)
-                        .scroll(new Time.Builder().time("60s").build())
-                        .build();
-
-                    searchResponse = client.scroll(searchScrollRequest, Map.class);
-                } while (!searchResponse.hits().hits().isEmpty());
+                recordsCount.set(FileSerde.writeAll(output, hitFlux).blockOptional().orElse(0L));
             } catch (IOException e) {
                 throw new RuntimeException(e);
             } finally {
-                this.clearScrollId(logger, client, scrollId);
+                this.clearScrollId(logger, client, scrollId.get());
             }
 
             // metrics
@@ -138,7 +155,7 @@ public class Scroll extends AbstractSearch implements RunnableTask<Scroll.Output
 
         try {
             client.clearScroll(clearScrollRequest);
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             logger.warn("Failed to clear scroll", e);
         }
     }
